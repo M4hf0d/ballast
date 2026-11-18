@@ -1,0 +1,12 @@
+{
+  "_comment": "Majors for which the HA engine, pgBackRest and the full chaos suite pass. `ballast_pg_version: latest` resolves to `latest`. Updated per release (spec section 4, open question on machine-readable matrix).",
+  "latest": 18,
+  "supported": [18],
+  "components": {
+    "18": {
+      "postgresql": "18.7 (PGDG noble)",
+      "pg_auto_failover": "2.2 (postgresql-18-auto-failover 2.2-4.pgdg24.04+2)",
+      "pgbackrest": "2.60.1"
+    }
+  }
+}

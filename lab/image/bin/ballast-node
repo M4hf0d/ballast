@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Ballast lab entrypoint. Roles: monitor (witness), data (db1/db2), probe, sink.
+#
+# First boot creates the node with pg_autoctl; later boots (docker start, docker restart)
+# just run the existing node, exactly like the systemd unit does on a real host.
+set -euo pipefail
+
+role="${BALLAST_ROLE:?BALLAST_ROLE is required}"
+name="${BALLAST_NODE_NAME:-$(hostname)}"
+subnet="${BALLAST_SUBNET:-10.77.0.0/24}"
+monitor_host="${BALLAST_MONITOR_HOST:-witness}"
+monitor_uri="postgres://autoctl_node@${monitor_host}:5432/pg_auto_failover?sslmode=require&connect_timeout=3"
+
+log() { echo "[ballast-node ${name}] $*" >&2; }
+
+have_autoctl_config() {
+  [ -d "${XDG_CONFIG_HOME}/pg_autoctl" ] && [ -n "$(find "${XDG_CONFIG_HOME}/pg_autoctl" -name pg_autoctl.cfg -print -quit)" ]
+}
+
+render_pgbackrest_conf() {
+  local tmp
+  tmp="$(mktemp)"
+  sed -e "s|@CIPHER_PASS@|${BALLAST_REPO_CIPHER_PASS:?BALLAST_REPO_CIPHER_PASS is required}|" \
+      -e "s|@RETENTION_FULL@|${BALLAST_REPO1_RETENTION_FULL:-4}|" \
+      -e "s|@PGDATA@|${PGDATA}|" \
+      /opt/ballast/conf/pgbackrest.conf.tmpl > "$tmp"
+  install -m 0600 "$tmp" /etc/pgbackrest/pgbackrest.conf
+  rm -f "$tmp"
+}
+
+start_notifier() {
+  # Fate-shared with this container on purpose: a dead or cut-off witness is a silent
+  # witness, which is what the external heartbeat (dead-man's switch) exists to catch.
+  # Double fork so the loop is reparented to tini (PID 1), not to pg_autoctl's supervisor.
+  local mode="$1"
+  ( (
+    while true; do
+      python3 /opt/ballast/bin/ballast-notifier --mode "$mode" --node "$name" 2>&1 | sed -u 's/^/[notifier] /' || true
+      sleep 2
+    done
+  ) & )
+}
+
+monitor_sql() {
+  psql "$monitor_uri" -XAtq -c "$1"
+}
+
+wait_for_monitor() {
+  log "waiting for monitor at ${monitor_host}"
+  until monitor_sql "select 1" >/dev/null 2>&1; do sleep 1; done
+}
+
+bootstrap_pgdata() {
+  log "bootstrapping a new cluster in ${PGDATA}"
+  initdb -D "$PGDATA" --data-checksums --encoding=UTF8 --locale=C.UTF-8 \
+         --auth-local=trust --auth-host=scram-sha-256 -U postgres >/dev/null
+  # pg_hba.conf and postgresql.auto.conf travel to every standby through pg_basebackup.
+  sed -e "s|@SUBNET@|${subnet}|g" /opt/ballast/conf/pg_hba.conf.tmpl > "$PGDATA/pg_hba.conf"
+  cat /opt/ballast/conf/baseline.conf >> "$PGDATA/postgresql.auto.conf"
+}
+
+case "$role" in
+  monitor)
+    render_pgbackrest_conf
+    start_notifier witness
+    if have_autoctl_config; then
+      log "existing monitor, running"
+      exec pg_autoctl run --pgdata "$PGDATA"
+    fi
+    log "creating monitor"
+    exec pg_autoctl create monitor --pgdata "$PGDATA" --pgport 5432 --hostname "$name" \
+         --auth trust --ssl-self-signed --run
+    ;;
+
+  data)
+    render_pgbackrest_conf
+    start_notifier data
+    if have_autoctl_config; then
+      log "existing node, running"
+      exec pg_autoctl run --pgdata "$PGDATA"
+    fi
+    wait_for_monitor
+    registered="$(monitor_sql "select count(*) from pgautofailover.node where formationid = 'default'")"
+    if [ "$registered" = "0" ] && [ "${BALLAST_BOOTSTRAP:-0}" = "1" ]; then
+      [ -s "$PGDATA/PG_VERSION" ] || bootstrap_pgdata
+    else
+      log "waiting for a primary before joining as standby"
+      until [ "$(monitor_sql "select count(*) from pgautofailover.node where formationid = 'default' and reportedstate in ('single','primary','wait_primary')" 2>/dev/null || echo 0)" != "0" ]; do
+        sleep 1
+      done
+    fi
+    log "creating node (candidate-priority=${BALLAST_CANDIDATE_PRIORITY:-50}, replication-quorum=${BALLAST_REPLICATION_QUORUM:-true})"
+    exec pg_autoctl create postgres --pgdata "$PGDATA" --pgport 5432 \
+         --hostname "$name" --name "$name" --monitor "$monitor_uri" \
+         --dbname ballast --ssl-self-signed --skip-pg-hba \
+         --candidate-priority "${BALLAST_CANDIDATE_PRIORITY:-50}" \
+         --replication-quorum "${BALLAST_REPLICATION_QUORUM:-true}" \
+         --run
+    ;;
+
+  probe)
+    exec sleep infinity
+    ;;
+
+  sink)
+    exec python3 /opt/ballast/bin/ballast-sink
+    ;;
+
+  *)
+    log "unknown role: $role"; exit 2
+    ;;
+esac

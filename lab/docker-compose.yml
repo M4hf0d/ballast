@@ -1,0 +1,104 @@
+# Ballast local lab: witness (pg_auto_failover monitor + backup repo 1), two data nodes,
+# a probe writer and a sink that stands in for notification channels and the heartbeat
+# service. `ballast up` renders lab/.env from the inventory; plain `docker compose up`
+# also works with the defaults below.
+name: ballast-lab
+
+x-node: &node
+  image: ballast-lab-node:pg18
+  init: true
+  cap_add: [NET_ADMIN]
+  restart: "no"
+  stop_grace_period: 30s
+  # Runtime dirs are wiped on every (re)start, like /tmp and /run after a host reboot.
+  # Without this, pg_autoctl finds its own stale pidfile after `docker kill` + `docker start`
+  # (same PID 7 in the new namespace) and refuses to start.
+  tmpfs:
+    - /tmp
+    - /var/run/postgresql:uid=997,gid=997,mode=2775
+  env_file:
+    - path: .env
+      required: false
+
+services:
+  witness:
+    <<: *node
+    build: ./image
+    hostname: witness
+    environment:
+      BALLAST_ROLE: monitor
+      BALLAST_NODE_NAME: witness
+    volumes:
+      - witness_data:/var/lib/ballast
+      - pgbackrest_repo:/var/lib/pgbackrest
+    networks:
+      ballast: { ipv4_address: 10.77.0.13 }
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "/var/run/postgresql", "-d", "pg_auto_failover"]
+      interval: 2s
+      retries: 60
+
+  db1:
+    <<: *node
+    hostname: db1
+    environment:
+      BALLAST_ROLE: data
+      BALLAST_NODE_NAME: db1
+      BALLAST_BOOTSTRAP: "1"
+      BALLAST_CANDIDATE_PRIORITY: ${BALLAST_DB1_PRIORITY:-100}
+    volumes:
+      - db1_data:/var/lib/ballast
+      - pgbackrest_repo:/var/lib/pgbackrest
+    networks:
+      ballast: { ipv4_address: 10.77.0.11 }
+    depends_on:
+      witness: { condition: service_healthy }
+
+  db2:
+    <<: *node
+    hostname: db2
+    environment:
+      BALLAST_ROLE: data
+      BALLAST_NODE_NAME: db2
+      BALLAST_CANDIDATE_PRIORITY: ${BALLAST_DB2_PRIORITY:-90}
+    volumes:
+      - db2_data:/var/lib/ballast
+      - pgbackrest_repo:/var/lib/pgbackrest
+    networks:
+      ballast: { ipv4_address: 10.77.0.12 }
+    depends_on:
+      witness: { condition: service_healthy }
+      db1: { condition: service_started }
+
+  probe:
+    <<: *node
+    hostname: probe
+    environment:
+      BALLAST_ROLE: probe
+    volumes:
+      - probe_data:/var/lib/ballast-probe
+    networks:
+      ballast: { ipv4_address: 10.77.0.20 }
+
+  sink:
+    <<: *node
+    hostname: sink
+    environment:
+      BALLAST_ROLE: sink
+    ports:
+      - "127.0.0.1:${BALLAST_SINK_PORT:-18080}:8080"
+    networks:
+      ballast: { ipv4_address: 10.77.0.30 }
+
+volumes:
+  witness_data:
+  db1_data:
+  db2_data:
+  probe_data:
+  pgbackrest_repo:
+
+networks:
+  ballast:
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24

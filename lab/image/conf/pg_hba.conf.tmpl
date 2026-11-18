@@ -1,0 +1,12 @@
+# Ballast pg_hba.conf (lab profile). Generated at bootstrap and copied to every standby
+# by pg_basebackup. One line per purpose, scoped to the cluster subnet, never 0.0.0.0/0.
+#
+# Lab relaxation: pg_auto_failover internal roles use trust over TLS. The prod profile
+# uses hostssl + cert auth (clientcert=verify-full) for these roles (spec section 9).
+#
+# TYPE   DATABASE     USER                        ADDRESS     METHOD
+local    all          all                                     trust
+hostssl  all          ballast_app                 @SUBNET@    scram-sha-256
+hostssl  postgres     pgautofailover_monitor      @SUBNET@    trust
+hostssl  replication  pgautofailover_replicator   @SUBNET@    trust
+hostssl  all          pgautofailover_replicator   @SUBNET@    trust

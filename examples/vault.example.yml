@@ -1,0 +1,7 @@
+# Shape of the vault for examples/inventory.yml. In production this file is encrypted
+# with `ansible-vault encrypt`; these placeholder values exist only for `ballast validate`.
+ballast_repo_cipher_pass: "change-me"
+ballast_app_password: "change-me"
+ballast_telegram_bot_token: "change-me"
+ballast_smtp_password: "change-me"
+ballast_whatsapp_token: "change-me"

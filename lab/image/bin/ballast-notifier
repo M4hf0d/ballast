@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Ballast notifier (spec section 6, "Notification channels" and "Manual failover sequence").
+
+--mode witness  runs next to the pg_auto_failover monitor. It reads the monitor's node
+                table and raises BallastPrimaryUnreachable, BallastFailoverOccurred and
+                BallastSyncDegraded, and pings the external heartbeat (dead-man's switch).
+--mode data     runs on each data node and raises BallastMonitorDown when the witness
+                cannot be reached, because a dead witness cannot report its own death.
+
+The production design routes these through Alertmanager receivers. This POC delivers
+directly so the lab has no Prometheus dependency; the message content and the channel
+contract are the same.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import smtplib
+import sys
+import time
+import urllib.request
+from email.message import EmailMessage
+
+import psycopg
+
+PRIMARY_STATES = {"single", "primary", "wait_primary", "join_primary", "apply_settings"}
+
+
+def env_int(name, default):
+    return int(os.environ.get(name, default))
+
+
+CLUSTER = os.environ.get("BALLAST_CLUSTER_NAME", "ballast")
+CHANNELS = json.loads(os.environ.get("BALLAST_NOTIFY_JSON", "[]") or "[]")
+LAB_SINK = os.environ.get("BALLAST_LAB_SINK", "").rstrip("/")
+HEARTBEAT_URL = os.environ.get("BALLAST_HEARTBEAT_URL", "")
+HEARTBEAT_EVERY = env_int("BALLAST_HEARTBEAT_INTERVAL", 60)
+UNREACHABLE_AFTER = env_int("BALLAST_UNREACHABLE_AFTER", 30)
+REPEAT_EVERY = env_int("BALLAST_REPEAT_INTERVAL", 600)
+SYNC_DEGRADED_AFTER = env_int("BALLAST_SYNC_DEGRADED_AFTER", 120)
+MONITOR_DOWN_AFTER = env_int("BALLAST_MONITOR_DOWN_AFTER", 60)
+POLL = float(os.environ.get("BALLAST_POLL_INTERVAL", "2"))
+REPORT_STALE_AFTER = env_int("BALLAST_REPORT_STALE_AFTER", 10)
+MONITOR_HOST = os.environ.get("BALLAST_MONITOR_HOST", "witness")
+
+
+def log(msg):
+    print(f"{dt.datetime.now(dt.timezone.utc):%H:%M:%S} {msg}", flush=True)
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def lsn_to_int(lsn):
+    if not lsn:
+        return None
+    hi, lo = lsn.split("/")
+    return (int(hi, 16) << 32) + int(lo, 16)
+
+
+def fmt_bytes(n):
+    if n is None:
+        return "unknown"
+    for unit in ("B", "kB", "MB", "GB"):
+        if abs(n) < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+# --------------------------------------------------------------------------- delivery
+
+
+def http_post_json(url, payload, timeout=5):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+
+
+def render_text(alert):
+    head = f"[{alert['status'].upper()}] {alert['name']} ({alert['severity']}) - cluster {alert['cluster']}"
+    return head + "\n" + alert["summary"] + ("\n" + alert["details"] if alert.get("details") else "")
+
+
+def send(channel, alert):
+    kind = channel.get("type", "webhook")
+    text = render_text(alert)
+    if LAB_SINK:
+        # Lab: every channel type lands on the sink so tests can assert "all channels".
+        http_post_json(f"{LAB_SINK}/channel/{kind}", {"channel": channel, "alert": alert, "text": text})
+        return
+    if kind == "webhook":
+        http_post_json(channel["url"], {"alert": alert, "text": text})
+    elif kind == "whatsapp":
+        relay = channel.get("relay_url") or os.environ["BALLAST_WHATSAPP_RELAY_URL"]
+        http_post_json(relay, {"to": channel["to"], "text": text})
+    elif kind == "telegram":
+        token = os.environ["BALLAST_TELEGRAM_BOT_TOKEN"]
+        http_post_json(f"https://api.telegram.org/bot{token}/sendMessage", {"chat_id": channel["chat_id"], "text": text})
+    elif kind == "email":
+        msg = EmailMessage()
+        msg["Subject"] = text.splitlines()[0]
+        msg["From"] = os.environ.get("BALLAST_SMTP_FROM", "ballast@localhost")
+        msg["To"] = channel["to"]
+        msg.set_content(text)
+        with smtplib.SMTP(os.environ["BALLAST_SMTP_HOST"], env_int("BALLAST_SMTP_PORT", 587), timeout=10) as s:
+            s.starttls()
+            if os.environ.get("BALLAST_SMTP_USER"):
+                s.login(os.environ["BALLAST_SMTP_USER"], os.environ["BALLAST_SMTP_PASSWORD"])
+            s.send_message(msg)
+    else:
+        raise ValueError(f"unknown channel type {kind}")
+
+
+def notify(alert):
+    alert.setdefault("cluster", CLUSTER)
+    alert.setdefault("sent_at", utcnow().isoformat())
+    log(f"NOTIFY {alert['status']} {alert['name']}: {alert['summary']}")
+    if not CHANNELS:
+        log("no notification channel configured")
+    for ch in CHANNELS:
+        try:
+            send(ch, alert)
+        except Exception as exc:  # one broken channel must not silence the others
+            log(f"channel {ch.get('type')} failed: {exc}")
+
+
+class Alert:
+    """One alert's lifecycle: pending -> firing (repeats) -> resolved."""
+
+    def __init__(self, name, severity, after):
+        self.name, self.severity, self.after = name, severity, after
+        self.pending_since = None
+        self.firing = False
+        self.last_sent = 0.0
+        self.labels = {}
+
+    def update(self, active, summary_fn, resolve_summary_fn=None):
+        now = time.monotonic()
+        if active:
+            if self.pending_since is None:
+                self.pending_since = now
+            if not self.firing and now - self.pending_since >= self.after:
+                self.firing = True
+                self._send("firing", summary_fn())
+            elif self.firing and now - self.last_sent >= REPEAT_EVERY:
+                self._send("firing", summary_fn())
+        else:
+            if self.firing and resolve_summary_fn is not None:
+                self._send("resolved", resolve_summary_fn())
+            self.pending_since = None
+            self.firing = False
+
+    def _send(self, status, content):
+        summary, details = content
+        self.last_sent = time.monotonic()
+        notify({"name": self.name, "severity": self.severity, "status": status, "summary": summary,
+                "details": details, **self.labels})
+
+
+# --------------------------------------------------------------------------- witness mode
+
+NODE_SQL = """
+select nodeid, nodename, nodehost, nodeport, goalstate::text as goal, reportedstate::text as reported,
+       reportedpgisrunning as pg_running, health, candidatepriority as priority,
+       replicationquorum as quorum, reportedlsn::text as lsn, reportedtli as tli,
+       extract(epoch from now() - reporttime)::float as report_age,
+       extract(epoch from now() - healthchecktime)::float as hc_age,
+       reporttime
+  from pgautofailover.node
+ where formationid = 'default' and groupid = 0
+ order by nodeid
+"""
+
+
+def node_down(n):
+    return n["health"] == 0 or not n["pg_running"] or (n["report_age"] or 0) > REPORT_STALE_AFTER
+
+
+def witness_loop():
+    conninfo = "host=/var/run/postgresql dbname=pg_auto_failover user=postgres connect_timeout=3"
+    unreachable = Alert("BallastPrimaryUnreachable", "P1", UNREACHABLE_AFTER)
+    degraded = Alert("BallastSyncDegraded", "P2", SYNC_DEGRADED_AFTER)
+    last_primary = None
+    last_heartbeat = 0.0
+    down_since = {}
+
+    while True:
+        if HEARTBEAT_URL and time.monotonic() - last_heartbeat >= HEARTBEAT_EVERY:
+            last_heartbeat = time.monotonic()
+            try:
+                urllib.request.urlopen(HEARTBEAT_URL, timeout=5).read()
+            except Exception as exc:
+                log(f"heartbeat failed: {exc}")
+        try:
+            with psycopg.connect(conninfo, autocommit=True) as conn:
+                nodes = [dict(zip([c.name for c in cur.description], row))
+                         for cur in [conn.execute(NODE_SQL)] for row in cur.fetchall()]
+        except Exception as exc:
+            log(f"monitor query failed: {exc}")
+            time.sleep(POLL)
+            continue
+
+        primaries = [n for n in nodes if n["goal"] in PRIMARY_STATES]
+        primary = primaries[0] if len(primaries) == 1 else None
+        manual = bool(nodes) and all(n["priority"] == 0 for n in nodes)
+
+        for n in nodes:
+            if node_down(n):
+                down_since.setdefault(n["nodename"], utcnow() - dt.timedelta(seconds=min(n["report_age"] or 0, 3600)))
+            else:
+                down_since.pop(n["nodename"], None)
+
+        # BallastFailoverOccurred: the monitor's primary changed (auto failover, promote or switchover).
+        if primary is not None:
+            if last_primary is not None and primary["nodename"] != last_primary:
+                lsn = primary["lsn"]
+                notify({"name": "BallastFailoverOccurred", "severity": "P1 (info if planned switchover)",
+                        "status": "firing", "node": primary["nodename"],
+                        "summary": f"New primary is {primary['nodename']} (was {last_primary}), "
+                                   f"timeline {primary['tli']}, started from LSN {lsn}.",
+                        "details": "Old primary rejoins as standby via pg_rewind when it comes back."})
+                if unreachable.firing:
+                    unreachable.labels = {"node": last_primary}
+                    unreachable._send("resolved", (f"Superseded: {primary['nodename']} is now primary.", ""))
+                    unreachable.firing, unreachable.pending_since = False, None
+            last_primary = primary["nodename"]
+
+        # BallastPrimaryUnreachable: the current primary looks dead to the witness.
+        p_down = primary is not None and node_down(primary)
+        if primary is not None:
+            standbys = [n for n in nodes if n["nodename"] != primary["nodename"]]
+
+            def unreachable_summary(primary=primary, standbys=standbys):
+                since = down_since.get(primary["nodename"], utcnow())
+                lines = [
+                    f"Witness health check: {'FAILING' if primary['health'] == 0 else 'ok'}; "
+                    f"last report from its keeper {primary['report_age']:.0f} s ago.",
+                ]
+                p_lsn = lsn_to_int(primary["lsn"])
+                for s in standbys:
+                    s_lsn = lsn_to_int(s["lsn"])
+                    lag = (p_lsn - s_lsn) if (p_lsn is not None and s_lsn is not None) else None
+                    lines.append(
+                        f"Standby {s['nodename']}: state {s['reported']}, "
+                        f"{'reachable' if not node_down(s) else 'ALSO DOWN'}, LSN {s['lsn']}, "
+                        f"behind last known primary LSN by {fmt_bytes(max(lag, 0) if lag is not None else None)} "
+                        f"(data at risk if promoted now)."
+                    )
+                target = next((s for s in standbys if not node_down(s)), None)
+                if manual:
+                    lines.append("Failover mode: manual. The standby will NOT be promoted automatically.")
+                    if target:
+                        lines.append(f"To promote: ballast promote {target['nodename']}")
+                else:
+                    lines.append("Failover mode: auto. The monitor will promote after its timeouts.")
+                return (f"Primary {primary['nodename']} ({primary['nodehost']}:{primary['nodeport']}) "
+                        f"unreachable since {since:%Y-%m-%d %H:%M:%S}Z.", "\n".join(lines))
+
+            def unreachable_resolved(primary=primary):
+                return (f"Primary {primary['nodename']} is reachable again. No role change was made.", "")
+
+            unreachable.labels = {"node": primary["nodename"]}
+            unreachable.update(p_down, unreachable_summary, unreachable_resolved)
+
+            in_wait = primary["reported"] == "wait_primary" and not p_down
+            degraded.labels = {"node": primary["nodename"]}
+            degraded.update(
+                in_wait,
+                lambda: (f"Primary {primary['nodename']} is in wait_primary: synchronous replication dropped, "
+                         "writes continue, RPO is non-zero until the standby catches up.", ""),
+                lambda: (f"Primary {primary['nodename']} is back in synchronous mode.", ""),
+            )
+
+        time.sleep(POLL)
+
+
+# --------------------------------------------------------------------------- data mode
+
+
+def data_loop(node):
+    uri = f"postgres://autoctl_node@{MONITOR_HOST}:5432/pg_auto_failover?sslmode=require&connect_timeout=3"
+    monitor_down = Alert("BallastMonitorDown", "P1", MONITOR_DOWN_AFTER)
+    monitor_down.labels = {"node": node}
+    while True:
+        try:
+            with psycopg.connect(uri, autocommit=True) as conn:
+                conn.execute("select 1")
+            ok = True
+        except Exception:
+            ok = False
+        monitor_down.update(
+            not ok,
+            lambda: (f"Data node {node} cannot reach the monitor on {MONITOR_HOST}. Replication and writes "
+                     "continue; monitor-driven promotion is unavailable until the witness returns.",
+                     "If the primary is also lost: ballast promote --force <node> --i-have-fenced-the-old-primary"),
+            lambda: (f"Data node {node} reaches the monitor again.", ""),
+        )
+        time.sleep(POLL)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["witness", "data"], required=True)
+    ap.add_argument("--node", default=os.uname().nodename)
+    ap.add_argument("--test", action="store_true", help="send one test message to every channel and exit")
+    args = ap.parse_args()
+    if args.test:
+        notify({"name": "BallastNotifyTest", "severity": "info", "status": "firing", "node": args.node,
+                "summary": f"Test message from {args.node}. If you can read this, this channel works.",
+                "details": ""})
+        return 0
+    log(f"starting in {args.mode} mode, {len(CHANNELS)} channel(s), lab sink={'yes' if LAB_SINK else 'no'}")
+    if args.mode == "witness":
+        witness_loop()
+    else:
+        data_loop(args.node)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

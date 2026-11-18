@@ -1,0 +1,21 @@
+# Rendered at container start by ballast-node. The cipher passphrase comes from the
+# lab secrets file (production: Ansible Vault). Never commit the rendered file.
+[global]
+repo1-path=/var/lib/pgbackrest
+repo1-retention-full=@RETENTION_FULL@
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass=@CIPHER_PASS@
+archive-async=y
+spool-path=/var/spool/pgbackrest
+lock-path=/tmp/pgbackrest
+log-path=/var/log/pgbackrest
+log-level-console=warn
+log-level-file=info
+start-fast=y
+process-max=2
+compress-type=zst
+
+[ballast]
+pg1-path=@PGDATA@
+pg1-port=5432
+pg1-socket-path=/var/run/postgresql

@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Probe writer and data-loss checker (spec section 11, "Harness").
+
+run    inserts a monotonically increasing id at --rate writes/s through the multi-host
+       libpq string (target_session_attrs=read-write), and appends every id the server
+       acknowledged to an ack log, client side, with a monotonic timestamp.
+check  compares acknowledged ids against rows present on the current primary. Any
+       acknowledged id that is missing is data loss. It also reports the longest gap
+       between two acknowledged writes, which is the write unavailability.
+"""
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+
+import psycopg
+
+ACK_DIR = "/var/lib/ballast-probe"
+STOP = False
+
+
+def dsn():
+    return os.environ["BALLAST_APP_DSN"]
+
+
+def on_signal(*_):
+    global STOP
+    STOP = True
+
+
+def run(args):
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    path = os.path.join(ACK_DIR, f"{args.run_id}.acks")
+    with open(os.path.join(ACK_DIR, f"{args.run_id}.pid"), "w") as f:
+        f.write(str(os.getpid()))
+    interval = 1.0 / args.rate
+    next_id, conn, errors = 0, None, 0
+    with open(path, "a", buffering=1) as acks:
+        next_t = time.monotonic()
+        while not STOP:
+            if conn is None:
+                try:
+                    conn = psycopg.connect(dsn(), autocommit=True)
+                except psycopg.Error:
+                    errors += 1
+                    time.sleep(0.2)
+                    continue
+            next_id += 1
+            try:
+                conn.execute("insert into ballast_probe (run, id) values (%s, %s)", (args.run_id, next_id))
+                acks.write(f"{next_id} {time.monotonic():.4f} {time.time():.4f}\n")
+            except psycopg.Error:
+                # Not acknowledged: the row may or may not exist; either way it is not a loss.
+                errors += 1
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                continue
+            next_t += interval
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_t = time.monotonic()
+    print(json.dumps({"run_id": args.run_id, "last_id": next_id, "errors": errors}))
+
+
+def check(args):
+    path = os.path.join(ACK_DIR, f"{args.run_id}.acks")
+    acked, stamps = [], []
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 3:
+                acked.append(int(parts[0]))
+                stamps.append((float(parts[1]), float(parts[2])))
+    deadline = time.monotonic() + args.timeout
+    while True:
+        try:
+            with psycopg.connect(dsn(), autocommit=True) as conn:
+                present = {r[0] for r in conn.execute(
+                    "select id from ballast_probe where run = %s", (args.run_id,)).fetchall()}
+                server = conn.execute("select inet_server_addr()::text").fetchone()[0]
+            break
+        except psycopg.Error as exc:
+            if time.monotonic() > deadline:
+                print(json.dumps({"run_id": args.run_id, "error": f"cannot reach a primary: {exc}"}))
+                return 2
+            time.sleep(1)
+    missing = [i for i in acked if i not in present]
+    gaps = []
+    for (a_mono, a_wall), (b_mono, _) in zip(stamps, stamps[1:]):
+        if b_mono - a_mono >= 1.0:
+            gaps.append({"at_unix": round(a_wall, 3), "seconds": round(b_mono - a_mono, 3)})
+    result = {
+        "run_id": args.run_id,
+        "acked": len(acked),
+        "present_on_primary": len(present),
+        "missing_count": len(missing),
+        "missing_sample": missing[:20],
+        "max_gap_s": max((g["seconds"] for g in gaps), default=0.0),
+        "gaps": gaps,
+        "checked_on": server,
+        "first_ack_unix": stamps[0][1] if stamps else None,
+        "last_ack_unix": stamps[-1][1] if stamps else None,
+    }
+    print(json.dumps(result))
+    return 0 if not missing else 1
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--run-id", required=True)
+    r.add_argument("--rate", type=float, default=50.0)
+    c = sub.add_parser("check")
+    c.add_argument("--run-id", required=True)
+    c.add_argument("--timeout", type=float, default=60.0)
+    args = ap.parse_args()
+    return run(args) if args.cmd == "run" else check(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

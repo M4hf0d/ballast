@@ -1,0 +1,25 @@
+# Minimal valid production inventory (spec section 10). `ballast validate --vault vault.yml`
+# checks it; provisioning real hosts with Ansible is not part of the POC.
+all:
+  vars:
+    ballast_profile: prod            # prod | lab
+    ballast_cluster_name: salt
+    ballast_pg_version: latest       # latest | <major> in the compatibility matrix
+    ballast_protection_mode: availability   # availability | performance
+    ballast_failover_mode: manual           # manual | auto
+    ballast_notify:
+      - { type: telegram, chat_id: "-1001234567890" }   # bot token in vault
+      - { type: email, to: oncall@example.com }
+      - { type: whatsapp, to: "+213XXXXXXXXX" }        # via webhook relay
+    ballast_heartbeat_url: https://hc.example.com/ping/<uuid>
+    ballast_actions_enabled: false          # TOTP-protected promote page
+    ballast_repo2_s3_endpoint: https://s3.example.dz
+    ballast_repo2_s3_bucket: salt-pgbackrest
+  children:
+    ballast_data:
+      hosts:
+        db1: { ansible_host: 10.0.0.11, ballast_candidate_priority: 100 }
+        db2: { ansible_host: 10.0.0.12, ballast_candidate_priority: 90 }
+    ballast_witness:
+      hosts:
+        witness: { ansible_host: 10.0.0.13 }

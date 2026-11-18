@@ -1,0 +1,27 @@
+# Lab inventory: the three hosts are the Compose services in lab/docker-compose.yml.
+# `ballast up` renders lab/.env from this file. Every notification channel is redirected
+# to the lab sink, so no real Telegram/email/WhatsApp message is ever sent from the lab.
+all:
+  vars:
+    ballast_profile: lab
+    ballast_cluster_name: salt-lab
+    ballast_pg_version: latest                 # resolves through compatibility.json
+    ballast_protection_mode: availability      # availability | performance
+    ballast_failover_mode: manual              # manual | auto
+    ballast_notify:
+      - { type: telegram, chat_id: "-1001234567890" }
+      - { type: email, to: oncall@example.com }
+      - { type: whatsapp, to: "+213XXXXXXXXX" }
+    ballast_heartbeat_url: https://hc.example.com/ping/lab   # lab: redirected to the sink
+    ballast_actions_enabled: false
+    # pg_auto_failover monitor settings (milliseconds). Empty = upstream defaults:
+    # health_check_period 5000, node_considered_unhealthy_timeout 20000, primary_demote_timeout 30000.
+    ballast_monitor_settings: {}
+  children:
+    ballast_data:
+      hosts:
+        db1: { ansible_host: 10.77.0.11, ballast_candidate_priority: 100 }
+        db2: { ansible_host: 10.77.0.12, ballast_candidate_priority: 90 }
+    ballast_witness:
+      hosts:
+        witness: { ansible_host: 10.77.0.13 }
